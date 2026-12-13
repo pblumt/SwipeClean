@@ -1,0 +1,28 @@
+name: SwipeClean
+options:
+  bundleIdPrefix: com.swipeclean
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  SwipeClean:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+    info:
+      path: Config/Info.plist
+      properties:
+        CFBundleDisplayName: SwipeClean
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSPhotoLibraryUsageDescription: "O SwipeClean precisa acessar sua galeria para você revisar e apagar fotos e vídeos."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.swipeclean.app
+        TARGETED_DEVICE_FAMILY: "1"
