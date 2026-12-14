@@ -21,6 +21,16 @@ enum MediaFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct FilterSettings: Equatable {
+    var sort: SortMode = .newest
+    var media: MediaFilter = .all
+    var year: Int? = nil
+    var month: Int? = nil
+    var groupSimilar: Bool = false
+    /// Distância máxima do hash perceptual (2 = quase idênticas, 16 = bem flexível)
+    var sensitivity: Int = 8
+}
+
 struct PendingItem: Codable, Hashable {
     let id: String
     let size: Int64
@@ -36,22 +46,29 @@ private struct SavedState: Codable {
 @MainActor
 final class ReviewStore: ObservableObject {
     @Published var authStatus: PHAuthorizationStatus = .notDetermined
+    @Published private(set) var settings = FilterSettings()
+    @Published private(set) var availableYears: [Int] = []
+
+    // Modo normal (uma foto por vez)
     @Published private(set) var queue: [PHAsset] = []
     @Published private(set) var index: Int = 0
+
+    // Modo "fotos parecidas"
+    @Published private(set) var groups: [[PHAsset]] = []
+    @Published private(set) var groupIndex: Int = 0
+    @Published private(set) var isGrouping = false
+    @Published private(set) var groupingProgress: Double = 0
+
     @Published private(set) var pending: [PendingItem] = []
     @Published private(set) var deletedCount: Int = 0
     @Published private(set) var freedBytes: Int64 = 0
     @Published var isLoading = false
 
-    @Published var sortMode: SortMode = .newest {
-        didSet { if oldValue != sortMode { reload() } }
-    }
-    @Published var filter: MediaFilter = .all {
-        didSet { if oldValue != filter { reload() } }
-    }
-
     private var kept = Set<String>()
     private var unsavedChanges = 0
+    private var undoFloor = 0
+    private var undoFloorGroup = 0
+    private var groupingToken: CancelToken?
 
     init() {
         loadState()
@@ -63,12 +80,24 @@ final class ReviewStore: ObservableObject {
         index < queue.count ? queue[index] : nil
     }
 
+    var currentGroup: [PHAsset]? {
+        groupIndex < groups.count ? groups[groupIndex] : nil
+    }
+
     var remaining: Int {
         max(queue.count - index, 0)
     }
 
+    var groupsRemaining: Int {
+        max(groups.count - groupIndex, 0)
+    }
+
     var pendingBytes: Int64 {
         pending.reduce(0) { $0 + $1.size }
+    }
+
+    var canUndo: Bool {
+        settings.groupSimilar ? groupIndex > undoFloorGroup : index > undoFloor
     }
 
     // MARK: - Permissão e carregamento
@@ -88,16 +117,58 @@ final class ReviewStore: ObservableObject {
         }
     }
 
+    func apply(_ new: FilterSettings) {
+        guard new != settings else { return }
+        settings = new
+        reload()
+    }
+
+    private func dateRange() -> (start: Date, end: Date)? {
+        guard let year = settings.year else { return nil }
+        let cal = Calendar.current
+        var comps = DateComponents()
+        comps.year = year
+        comps.month = settings.month ?? 1
+        comps.day = 1
+        guard let start = cal.date(from: comps),
+              let end = cal.date(byAdding: settings.month == nil ? .year : .month, value: 1, to: start) else {
+            return nil
+        }
+        return (start, end)
+    }
+
+    private func refreshYears() {
+        let o = PHFetchOptions()
+        o.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        let all = PHAsset.fetchAssets(with: o)
+        guard let first = all.firstObject?.creationDate,
+              let last = all.lastObject?.creationDate else {
+            availableYears = []
+            return
+        }
+        let cal = Calendar.current
+        let y1 = cal.component(.year, from: first)
+        let y2 = cal.component(.year, from: last)
+        availableYears = y1 <= y2 ? Array((y1...y2).reversed()) : []
+    }
+
     func reload() {
         guard authStatus == .authorized || authStatus == .limited else { return }
+        groupingToken?.cancel()
+        isGrouping = false
         isLoading = true
         ImageLoader.reset()
+        refreshYears()
 
         let opts = PHFetchOptions()
-        opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: sortMode == .oldest)]
+        opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: settings.sort == .oldest)]
+        if let range = dateRange() {
+            opts.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@",
+                                         range.start as NSDate, range.end as NSDate)
+        }
 
         let fetch: PHFetchResult<PHAsset>
-        switch filter {
+        switch settings.media {
         case .videos:
             fetch = PHAsset.fetchAssets(with: .video, options: opts)
         case .photos, .screenshots:
@@ -108,7 +179,7 @@ final class ReviewStore: ObservableObject {
 
         let keptIDs = kept
         let pendingIDs = Set(pending.map { $0.id })
-        let onlyScreenshots = (filter == .screenshots)
+        let onlyScreenshots = (settings.media == .screenshots)
 
         var result: [PHAsset] = []
         result.reserveCapacity(fetch.count)
@@ -118,14 +189,23 @@ final class ReviewStore: ObservableObject {
             if onlyScreenshots && !asset.mediaSubtypes.contains(.photoScreenshot) { return }
             result.append(asset)
         }
-        if sortMode == .random {
+        if settings.sort == .random {
             result.shuffle()
         }
 
         queue = result
         index = 0
-        prefetchUpcoming()
+        undoFloor = 0
+        undoFloorGroup = 0
+        groups = []
+        groupIndex = 0
         isLoading = false
+
+        if settings.groupSimilar {
+            startGrouping()
+        } else {
+            prefetchUpcoming()
+        }
     }
 
     private func prefetchUpcoming() {
@@ -135,7 +215,81 @@ final class ReviewStore: ObservableObject {
         ImageLoader.prefetch(Array(queue[start..<end]))
     }
 
-    // MARK: - Decisões
+    // MARK: - Agrupamento de fotos parecidas
+
+    private func startGrouping() {
+        groupingToken?.cancel()
+        let token = CancelToken()
+        groupingToken = token
+        isGrouping = true
+        groupingProgress = 0
+
+        let images = queue.filter { $0.mediaType == .image }
+        let threshold = settings.sensitivity
+        let sortMode = settings.sort
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let cache = HashCache.load()
+            let result = SimilarityEngine.compute(assets: images,
+                                                  cache: cache,
+                                                  threshold: threshold,
+                                                  token: token) { progress in
+                Task { @MainActor in
+                    if !token.isCancelled { self.groupingProgress = progress }
+                }
+            }
+            if !result.cancelled { HashCache.save(result.cache) }
+
+            Task { @MainActor in
+                guard !token.isCancelled else { return }
+                var found = result.groups
+                if sortMode == .newest {
+                    found.reverse()
+                } else if sortMode == .random {
+                    found.shuffle()
+                }
+                self.groups = found
+                self.groupIndex = 0
+                self.isGrouping = false
+            }
+        }
+    }
+
+    func cancelGrouping() {
+        groupingToken?.cancel()
+        isGrouping = false
+        var s = settings
+        s.groupSimilar = false
+        settings = s
+        reload()
+    }
+
+    func decideGroup(keeping keepIDs: Set<String>) {
+        guard let group = currentGroup else { return }
+        for asset in group {
+            let id = asset.localIdentifier
+            if keepIDs.contains(id) {
+                kept.insert(id)
+            } else {
+                pending.append(PendingItem(id: id, size: Self.fileSize(of: asset)))
+            }
+        }
+        groupIndex += 1
+        unsavedChanges += 1
+        if unsavedChanges >= 10 { save() }
+    }
+
+    func undoGroup() {
+        guard groupIndex > undoFloorGroup else { return }
+        groupIndex -= 1
+        let ids = Set(groups[groupIndex].map { $0.localIdentifier })
+        for id in ids { kept.remove(id) }
+        pending.removeAll { ids.contains($0.id) }
+        unsavedChanges += 1
+        if unsavedChanges >= 10 { save() }
+    }
+
+    // MARK: - Decisões (modo normal)
 
     func decide(_ decision: Decision) {
         guard let asset = current else { return }
@@ -155,7 +309,7 @@ final class ReviewStore: ObservableObject {
     }
 
     func undo() {
-        guard index > 0 else { return }
+        guard index > undoFloor else { return }
         index -= 1
         let id = queue[index].localIdentifier
         kept.remove(id)
@@ -164,6 +318,12 @@ final class ReviewStore: ObservableObject {
 
         unsavedChanges += 1
         if unsavedChanges >= 10 { save() }
+    }
+
+    /// Depois de adicionar a foto atual a um álbum, conta como "mantida" e passa pra próxima.
+    func keepAfterAlbum(_ asset: PHAsset) {
+        guard current?.localIdentifier == asset.localIdentifier else { return }
+        decide(.keep)
     }
 
     /// Tira um item da lista "para apagar" e marca como mantido.
@@ -206,6 +366,9 @@ final class ReviewStore: ObservableObject {
         deletedCount += items.count
         freedBytes += items.reduce(0) { $0 + $1.size }
         pending.removeAll()
+        // Não dá mais para desfazer decisões que já foram apagadas de verdade.
+        undoFloor = index
+        undoFloorGroup = groupIndex
         save()
         return true
     }

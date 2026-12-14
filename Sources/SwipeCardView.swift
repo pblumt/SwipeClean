@@ -92,6 +92,7 @@ struct SwipeCardView: View {
     let asset: PHAsset
     @Binding var command: Decision?
     let onDecision: (Decision) -> Void
+    var onTap: () -> Void = {}
 
     @State private var offset: CGSize = .zero
     @State private var decided = false
@@ -104,6 +105,11 @@ struct SwipeCardView: View {
             AssetImageView(asset: asset)
             if asset.mediaType == .video {
                 videoBadge
+                Image(systemName: "play.circle.fill")
+                    .font(.system(size: 68))
+                    .foregroundColor(.white.opacity(0.9))
+                    .shadow(radius: 6)
+                    .allowsHitTesting(false)
             }
             stamp("MANTER", color: .green, isLeft: true, amount: offset.width / threshold)
             stamp("APAGAR", color: .red, isLeft: false, amount: -offset.width / threshold)
@@ -113,6 +119,7 @@ struct SwipeCardView: View {
         .offset(x: offset.width, y: offset.height * 0.3)
         .rotationEffect(.degrees(Double(offset.width) / 18))
         .gesture(drag)
+        .onTapGesture { onTap() }
         .onChange(of: command) { newValue in
             if let d = newValue {
                 command = nil
